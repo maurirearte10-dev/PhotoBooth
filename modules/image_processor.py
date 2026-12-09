@@ -90,7 +90,12 @@ class ImageProcessor:
         W = config.get("ancho", DEFAULT_STRIP_W)
         H = config.get("alto", DEFAULT_STRIP_H)
 
-        canvas = ImageProcessor._fondo(W, H, config)
+        overlay = ImageProcessor._overlay(W, H, config)
+        if overlay is not None:
+            # Plantilla con marcos: las fotos van abajo y el diseño (con huecos) encima
+            canvas = Image.new("RGB", (W, H), "#ffffff")
+        else:
+            canvas = ImageProcessor._fondo(W, H, config)
         draw = ImageDraw.Draw(canvas)
 
         slots = sorted(config.get("slots", []), key=lambda s: s.get("orden", 0))
@@ -111,6 +116,9 @@ class ImageProcessor:
             elif slot.get("type") == "texto":
                 ImageProcessor._render_texto_slot(
                     canvas, draw, slot, x, y, sw, sh, evento=evento)
+
+        if overlay is not None:
+            canvas = Image.alpha_composite(canvas.convert("RGBA"), overlay).convert("RGB")
 
         if trial:
             ImageProcessor._aplicar_marca_agua(canvas)
@@ -219,6 +227,22 @@ class ImageProcessor:
                          color=config.get("fondo_color", "#111111"))
 
     @staticmethod
+    def _overlay(W: int, H: int, config: dict) -> Image.Image | None:
+        """Diseño con huecos transparentes (plantillas 'marcos'), o None."""
+        ov = config.get("overlay_imagen")
+        if ov and os.path.exists(ov):
+            try:
+                img = Image.open(ov).convert("RGBA")
+                return img if img.size == (W, H) else img.resize((W, H), Image.LANCZOS)
+            except Exception:
+                return None
+        return None
+
+    @staticmethod
+    def n_fotos_config(config: dict) -> int:
+        return sum(1 for s in config.get("slots", []) if s.get("type", "foto") == "foto")
+
+    @staticmethod
     def _fit_crop(img: Image.Image, tw: int, th: int) -> Image.Image:
         sw, sh = img.size
         ratio = max(tw / sw, th / sh)
@@ -249,7 +273,9 @@ class ImageProcessor:
         W = config.get("ancho", DEFAULT_STRIP_W)
         H = config.get("alto", DEFAULT_STRIP_H)
 
-        canvas = ImageProcessor._fondo(W, H, config)
+        overlay = ImageProcessor._overlay(W, H, config)
+        canvas = Image.new("RGB", (W, H), "#ffffff") if overlay is not None \
+            else ImageProcessor._fondo(W, H, config)
         draw = ImageDraw.Draw(canvas)
         foto_idx = 0
 
@@ -273,6 +299,8 @@ class ImageProcessor:
                     draw.text((x + (sw - tw) // 2, cy),
                               txt, fill=slot.get("color", "#fff"), font=fnt)
 
+        if overlay is not None:
+            canvas = Image.alpha_composite(canvas.convert("RGBA"), overlay).convert("RGB")
         canvas.thumbnail(size, Image.LANCZOS)
         return canvas
 

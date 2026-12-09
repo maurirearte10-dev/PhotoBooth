@@ -38,8 +38,9 @@ class CaptureUI(tk.Toplevel):
         self.after(50, lambda: self.attributes("-fullscreen", True))
 
         fmt = get_formato(evento.get("formato", "tira_5x15"))
-        self._n_elegir: int = fmt["n_fotos"]
-        self._n_total: int = fmt["n_fotos"] + 2
+        # Cantidad de fotos: la que pida la plantilla (marcos a medida), si no la del formato
+        self._n_elegir: int = self._n_fotos_plantilla() or fmt["n_fotos"]
+        self._n_total: int = self._n_elegir + 2
 
         self.cam = CameraManager()
         self._camara_index: int = int(evento.get("camara_index") or db.get_config("camara_index", "0"))
@@ -168,8 +169,25 @@ class CaptureUI(tk.Toplevel):
         self._idle_btn.place(relx=self._idle_cx, rely=0.70, anchor="center")
         self.frm_idle.bind("<Button-1>", lambda _: self._on_espacio())
 
+    def _es_vertical(self) -> bool:
+        """True si la pantalla está en vertical (tótem): alto > ancho."""
+        w, h = self.winfo_width(), self.winfo_height()
+        if w < 100 or h < 100:
+            w, h = self.winfo_screenwidth(), self.winfo_screenheight()
+        return h > w
+
+    def _idle_layout(self) -> dict:
+        """Posiciones relativas (rely) de los elementos del idle según orientación."""
+        if self._es_vertical() and self._slide_tiras:
+            # Vertical con tiras: texto arriba, slideshow al medio, botón abajo
+            return {"icon": 0.07, "titulo": 0.12, "sub": 0.195,
+                    "slide": 0.53, "btn": 0.87, "hint": 0.915}
+        return {"icon": 0.25, "titulo": 0.41, "sub": 0.545,
+                "slide": 0.50, "btn": 0.70, "hint": 0.795}
+
     def _posicionar_idle_content(self):
-        self._idle_btn.place(relx=self._idle_cx, rely=0.70, anchor="center")
+        lay = self._idle_layout()
+        self._idle_btn.place(relx=self._idle_cx, rely=lay["btn"], anchor="center")
         # El canvas PIL se re-renderiza en el próximo resize event
         w = self.frm_idle.winfo_width()
         h = self.frm_idle.winfo_height()
@@ -196,6 +214,9 @@ class CaptureUI(tk.Toplevel):
         draw = ImageDraw.Draw(canvas)
 
         cx = int(w * self._idle_cx)
+        lay = self._idle_layout()
+        # Ancho disponible para textos (con slideshow a la derecha queda menos)
+        max_tw = int(w * (0.90 if self._idle_cx == 0.5 else 0.66))
 
         # ── Helper fuente ────────────────────────────────────────────────────
         def _font(size, bold=False):
@@ -232,23 +253,33 @@ class CaptureUI(tk.Toplevel):
         fx, fy, fr = int(s * 0.73), body_top + int(s * 0.09), int(s * 0.06)
         di.ellipse([fx - fr, fy - fr, fx + fr, fy + fr], fill=(255, 245, 180, 220))
         ix = cx - icon_size // 2
-        iy = int(h * 0.25) - icon_size // 2
+        iy = int(h * lay["icon"]) - icon_size // 2
         canvas.paste(icon, (ix, iy), icon)
 
         # ── Título ───────────────────────────────────────────────────────────
         titulo = t("cabina.idle_titulo")
-        tf = _font(max(36, int(h * 0.075)), bold=True)
+        t_size = max(36, int(min(h * 0.075, w * 0.11)))
+        tf = _font(t_size, bold=True)
         tb = draw.textbbox((0, 0), titulo, font=tf)
+        while (tb[2] - tb[0]) > max_tw and t_size > 28:
+            t_size -= 4
+            tf = _font(t_size, bold=True)
+            tb = draw.textbbox((0, 0), titulo, font=tf)
         tx = cx - (tb[2] - tb[0]) // 2 - tb[0]
-        ty = int(h * 0.41)
+        ty = int(h * lay["titulo"])
         draw.text((tx, ty), titulo, fill=C["primary"], font=tf)
 
         # ── Subtítulo ────────────────────────────────────────────────────────
         sub = t("cabina.idle_subtitulo")
-        sf = _font(max(16, int(h * 0.026)))
+        s_size = max(16, int(min(h * 0.026, w * 0.04)))
+        sf = _font(s_size)
         sb = draw.textbbox((0, 0), sub, font=sf)
+        while (sb[2] - sb[0]) > max_tw and s_size > 12:
+            s_size -= 2
+            sf = _font(s_size)
+            sb = draw.textbbox((0, 0), sub, font=sf)
         sx = cx - (sb[2] - sb[0]) // 2 - sb[0]
-        sy = int(h * 0.545)
+        sy = int(h * lay["sub"])
         draw.text((sx, sy), sub, fill=C["text_gray"], font=sf)
 
         # ── Hint ─────────────────────────────────────────────────────────────
@@ -256,7 +287,7 @@ class CaptureUI(tk.Toplevel):
         hf = _font(max(12, int(h * 0.016)))
         hb = draw.textbbox((0, 0), hint, font=hf)
         hx = cx - (hb[2] - hb[0]) // 2 - hb[0]
-        hy = int(h * 0.795)
+        hy = int(h * lay["hint"])
         draw.text((hx, hy), hint, fill=C["text_muted"], font=hf)
 
         photo = ImageTk.PhotoImage(canvas)
@@ -350,19 +381,22 @@ class CaptureUI(tk.Toplevel):
                            corner_radius=0, height=88)
         hdr.pack(fill="x")
         hdr.pack_propagate(False)
+        self._sel_hdr = hdr
 
         self.lbl_seleccion_titulo = ctk.CTkLabel(
             hdr, text="",
             font=ctk.CTkFont(size=28, weight="bold"),
             text_color=C["text"])
-        self.lbl_seleccion_titulo.pack(side="left", padx=32, pady=(0, 4))
 
-        ctk.CTkLabel(hdr, text=t("cabina.seleccion_sub"),
-                     font=ctk.CTkFont(size=14),
-                     text_color=C["text_muted"]).pack(side="left", padx=(0, 32))
+        self._lbl_seleccion_sub = ctk.CTkLabel(
+            hdr, text=t("cabina.seleccion_sub"),
+            font=ctk.CTkFont(size=14),
+            text_color=C["text_muted"])
 
+        # El botón va directo en frm_seleccion y se ubica con place() según la
+        # orientación: en el header (horizontal) o abajo al centro (vertical)
         self.btn_confirmar_sel = ctk.CTkButton(
-            hdr, text=t("cabina.btn_confirmar"),
+            self.frm_seleccion, text=t("cabina.btn_confirmar"),
             width=220, height=50,
             font=ctk.CTkFont(size=15, weight="bold"),
             fg_color=C["primary"], text_color="#ffffff",
@@ -370,7 +404,7 @@ class CaptureUI(tk.Toplevel):
             corner_radius=25,
             state="disabled", command=self._confirmar_seleccion,
         )
-        self.btn_confirmar_sel.pack(side="right", padx=32)
+        self._layout_header_seleccion()
 
         self.frm_grid_fotos = ctk.CTkFrame(self.frm_seleccion, fg_color="transparent")
         self.frm_grid_fotos.pack(pady=20, padx=40, fill="both", expand=True)
@@ -511,16 +545,29 @@ class CaptureUI(tk.Toplevel):
             self._idle_cx = 0.5      # sin tiras → centrado
             self._posicionar_idle_content()
             return
-        self._idle_cx = 0.38         # con tiras → corrido a la izquierda
-        self._posicionar_idle_content()
         self._slide_idx = 0
-        self._slide_card.place(relx=0.80, rely=0.50, anchor="center")
+        if self._es_vertical():
+            # Tótem vertical: todo centrado, slideshow entre el título y el botón
+            self._idle_cx = 0.5
+            self._posicionar_idle_content()
+            self._slide_card.place(relx=0.5, rely=self._idle_layout()["slide"], anchor="center")
+        else:
+            self._idle_cx = 0.38     # con tiras → corrido a la izquierda
+            self._posicionar_idle_content()
+            self._slide_card.place(relx=0.80, rely=0.50, anchor="center")
         self._tick_slideshow()
 
     def _cargar_slide_img(self, ruta: str) -> Image.Image:
         img = Image.open(ruta).convert("RGB")
         sh = max(self.winfo_height(), 600)
-        target_h = min(int(sh * 0.70), 800)
+        if self._es_vertical():
+            # Entre el subtítulo y el botón: ~50% del alto, sin pasar el 85% del ancho
+            sw = max(self.winfo_width(), 400)
+            target_h = int(sh * 0.50)
+            if img.width * target_h / img.height > sw * 0.85:
+                target_h = int(sw * 0.85 * img.height / img.width)
+        else:
+            target_h = min(int(sh * 0.70), 800)
         ratio = target_h / img.height
         target_w = int(img.width * ratio)
         return img.resize((target_w, target_h), Image.LANCZOS)
@@ -778,15 +825,42 @@ class CaptureUI(tk.Toplevel):
         self._ocultar_todos()
         self.lbl_seleccion_titulo.configure(
             text=t("cabina.seleccion_titulo", n=self._n_elegir))
+        self._layout_header_seleccion()
         self.frm_seleccion.place(relx=0, rely=0, relwidth=1, relheight=1)
         self._indices_elegidos.clear()
         self._poblar_grid_seleccion()
         self._iniciar_idle_timer()
 
+    def _layout_header_seleccion(self):
+        """Acomoda título, subtítulo y botón de confirmar según la orientación."""
+        vertical = self._es_vertical()
+        self.lbl_seleccion_titulo.pack_forget()
+        self._lbl_seleccion_sub.pack_forget()
+        if vertical:
+            self._sel_hdr.configure(height=self._SEL_HDR_V)
+            self.lbl_seleccion_titulo.pack(side="top", pady=(28, 2))
+            self._lbl_seleccion_sub.pack(side="top")
+            self.btn_confirmar_sel.configure(width=360, height=64, corner_radius=32,
+                                             bg_color=C["bg"],
+                                             font=ctk.CTkFont(size=18, weight="bold"))
+            self.btn_confirmar_sel.place(relx=0.5, rely=1.0, y=-32, anchor="s")
+        else:
+            self._sel_hdr.configure(height=88)
+            self.lbl_seleccion_titulo.pack(side="left", padx=32, pady=(0, 4))
+            self._lbl_seleccion_sub.pack(side="left", padx=(0, 32))
+            self.btn_confirmar_sel.configure(width=220, height=50, corner_radius=25,
+                                             bg_color=C["bg_card"],
+                                             font=ctk.CTkFont(size=15, weight="bold"))
+            self.btn_confirmar_sel.place(relx=1.0, y=44, x=-32, anchor="e")
+        self.btn_confirmar_sel.lift()
+
+    _SEL_HDR_V = 130      # alto del header de selección en vertical
+    _SEL_FOOTER_V = 128   # espacio reservado abajo para el botón en vertical
+
     def _poblar_grid_seleccion(self):
         # Limpiar fotos anteriores (excepto header y botón)
         for w in self.frm_seleccion.place_slaves():
-            if w not in (self.frm_grid_fotos,):
+            if w not in (self.frm_grid_fotos, self.btn_confirmar_sel):
                 w.destroy()
         # también limpiar frm_grid_fotos (no lo usamos más para las fotos)
         for w in self.frm_grid_fotos.winfo_children():
@@ -794,17 +868,26 @@ class CaptureUI(tk.Toplevel):
 
         n = len(self._fotos)
         self.update_idletasks()
-        sw = max(self.winfo_width(), 1280)
-        sh = max(self.winfo_height(), 720)
+        vertical = self._es_vertical()
         gap = 14
 
-        cols = 3 if n > 3 else n
-        rows = 2 if n > 3 else 1
-        cols_row2 = n - cols if rows == 2 else 0
+        if vertical:
+            # Tótem vertical: 2 columnas, tantas filas como hagan falta
+            sw = max(self.winfo_width(), 400)
+            sh = max(self.winfo_height(), 900)
+            cols = 1 if n <= 2 else 2
+            rows = (n + cols - 1) // cols
+            top_h, bottom_h = self._SEL_HDR_V, self._SEL_FOOTER_V
+        else:
+            sw = max(self.winfo_width(), 1280)
+            sh = max(self.winfo_height(), 720)
+            cols = max(3, (n + 1) // 2) if n > 3 else n
+            rows = 2 if n > 3 else 1
+            top_h, bottom_h = 88, 0
 
-        # Espacio bajo el header (88px)
+        # Espacio entre el header y el pie
         avail_w = sw
-        avail_h = sh - 88
+        avail_h = sh - top_h - bottom_h
 
         # Tamaño uniforme: el mínimo de lo que entra por ancho y por alto
         tw_a = (avail_w - (cols + 1) * gap) // cols
@@ -816,20 +899,20 @@ class CaptureUI(tk.Toplevel):
         grid_w = cols * tw + (cols - 1) * gap
         grid_h = rows * th + (rows - 1) * gap
         x0 = (sw - grid_w) // 2
-        y0 = 88 + (avail_h - grid_h) // 2  # centrado vertical bajo el header
+        y0 = top_h + (avail_h - grid_h) // 2  # centrado vertical bajo el header
 
-        # Offset para centrar la fila inferior
-        row2_w = cols_row2 * tw + max(0, cols_row2 - 1) * gap
-        row2_offset = (grid_w - row2_w) // 2 if cols_row2 > 0 else 0
+        # La última fila, si queda incompleta, se centra
+        n_ultima = n - (rows - 1) * cols
+        ultima_w = n_ultima * tw + max(0, n_ultima - 1) * gap
+        ultima_offset = (grid_w - ultima_w) // 2
 
         self._thumb_refs = []
         self._btns_foto = []
 
         for i, img in enumerate(self._fotos):
-            r = 0 if i < cols else 1
-            c = i if i < cols else i - cols
+            r, c = divmod(i, cols)
 
-            x = x0 + c * (tw + gap) + (row2_offset if r == 1 else 0)
+            x = x0 + c * (tw + gap) + (ultima_offset if r == rows - 1 else 0)
             y = y0 + r * (th + gap)
 
             thumb = img.copy().resize((tw, th), Image.LANCZOS)
@@ -1012,7 +1095,13 @@ class CaptureUI(tk.Toplevel):
 
         # Mostrar preview redimensionado
         preview = tira.copy()
-        preview.thumbnail((360, 600), Image.LANCZOS)
+        if self._es_vertical():
+            # Tótem vertical: hay mucho alto disponible, la tira se ve más grande
+            sw = max(self.winfo_width(), 400)
+            sh = max(self.winfo_height(), 900)
+            preview.thumbnail((int(sw * 0.85), int(sh * 0.66)), Image.LANCZOS)
+        else:
+            preview.thumbnail((360, 600), Image.LANCZOS)
         self._tira_photo = ImageTk.PhotoImage(preview)
         self.lbl_tira.configure(image=self._tira_photo)
 
@@ -1023,6 +1112,19 @@ class CaptureUI(tk.Toplevel):
         if pid:
             return self.db.obtener_plantilla(pid)
         return None
+
+    def _n_fotos_plantilla(self) -> int:
+        """Cantidad de slots de foto de la plantilla del evento (0 si no hay plantilla)."""
+        import json
+        try:
+            p = self._cargar_plantilla()
+            if p and p.get("ruta_json") and os.path.exists(p["ruta_json"]):
+                with open(p["ruta_json"], encoding="utf-8") as f:
+                    cfg = json.load(f)
+                return sum(1 for s in cfg.get("slots", []) if s.get("type", "foto") == "foto")
+        except Exception:
+            pass
+        return 0
 
     # ── Acción final de sesión ────────────────────────────────────────────────
 
@@ -1186,6 +1288,18 @@ class CaptureUI(tk.Toplevel):
             estado_col = C["text_muted"]
             bg = C["bg_card"]
 
+        comb = sesion.get("combinada_con") or 0
+        if comb:
+            txt_comb = "🔗  " + ("Duplicada" if comb == sesion["id"]
+                                 else f"Combinada con #{comb}")
+            if impresa and not es_digital:
+                estado_txt += "   " + txt_comb
+            else:
+                # Digital (o combinada sin registro de impresión): la combinación es el estado
+                estado_txt = "✓  " + txt_comb[3:] if es_digital else txt_comb
+                estado_col = C["success"] if es_digital else C["primary"]
+                bg = "#0d1f0d" if es_digital else bg
+
         row = ctk.CTkFrame(parent, fg_color=bg, corner_radius=10,
                            border_width=1, border_color=C["border"])
         row.pack(fill="x", pady=4)
@@ -1326,6 +1440,9 @@ class CaptureUI(tk.Toplevel):
                             ok = PrintQueue._imprimir_par(ruta_pendiente, ruta_pareja,
                                                           self.evento, fmt)
                         if ok:
+                            PrintQueue.registrar_par(self.db, self.evento,
+                                                     item_cola.get("sesion_id"), sesion["id"],
+                                                     impreso=not es_digital)
                             self.after(0, self._nueva_sesion)
                     import threading
                     threading.Thread(target=_run, daemon=True).start()
@@ -1360,7 +1477,8 @@ class CaptureUI(tk.Toplevel):
         draw = ImageDraw.Draw(overlay)
 
         es_emoji = not txt.strip().isdigit()
-        font_size = int(h * 0.20) if es_emoji else int(h * 0.42)
+        # min() con el ancho: en vertical el alto es grande y el número no entraría
+        font_size = int(min(h * 0.20, w * 0.35)) if es_emoji else int(min(h * 0.42, w * 0.75))
         font = None
         for nombre in ("arialbd.ttf", "ariblk.ttf", "arial.ttf", "DejaVuSans-Bold.ttf"):
             try:
@@ -1399,7 +1517,7 @@ class CaptureUI(tk.Toplevel):
 
         # "¡Sonreí!" con stroke oscuro (sin emoji — Arial no los soporta en Windows)
         sub = "¡ Sonreí !"
-        sf_size = int(h * 0.048)
+        sf_size = int(min(h * 0.048, w * 0.08))
         sfont = None
         for nombre in ("arialbd.ttf", "arial.ttf", "DejaVuSans-Bold.ttf"):
             try:
@@ -1446,11 +1564,21 @@ class CaptureUI(tk.Toplevel):
             w = max(self.winfo_width(), 640)
             h = max(self.winfo_height(), 480)
             cam_w, cam_h = img.size
-            scale = min(w / cam_w, h / cam_h)
-            new_w, new_h = int(cam_w * scale), int(cam_h * scale)
-            resized = img.copy().resize((new_w, new_h), Image.BILINEAR)
-            frame = Image.new("RGB", (w, h), (0, 0, 0))
-            frame.paste(resized, ((w - new_w) // 2, (h - new_h) // 2))
+            if h > w:
+                # Tótem vertical: la cámara horizontal llena la pantalla recortando
+                # los costados (solo la vista; la foto se guarda completa y la
+                # plantilla toma el centro al componer la tira)
+                scale = max(w / cam_w, h / cam_h)
+                new_w, new_h = int(cam_w * scale), int(cam_h * scale)
+                left, top = (new_w - w) // 2, (new_h - h) // 2
+                frame = img.resize((new_w, new_h), Image.BILINEAR).crop(
+                    (left, top, left + w, top + h))
+            else:
+                scale = min(w / cam_w, h / cam_h)
+                new_w, new_h = int(cam_w * scale), int(cam_h * scale)
+                resized = img.copy().resize((new_w, new_h), Image.BILINEAR)
+                frame = Image.new("RGB", (w, h), (0, 0, 0))
+                frame.paste(resized, ((w - new_w) // 2, (h - new_h) // 2))
             txt = self._cd_texto
             if txt:
                 overlay = self._cd_get_overlay(txt, w, h)

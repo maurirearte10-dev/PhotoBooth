@@ -71,7 +71,10 @@ class PrintQueue:
 
         # Imprimir fuera del lock: puede tardar segundos sin bloquear otras sesiones
         ok = PrintQueue._imprimir_par(pendiente["ruta_tira"], ruta_tira, evento, fmt)
-        if not ok:
+        if ok:
+            PrintQueue.registrar_par(db, evento, pendiente.get("sesion_id"), sesion_id,
+                                     impreso=True)
+        else:
             # Re-encolar la tira pendiente original si la impresión falló
             db.cola_agregar(evento["id"], pendiente.get("sesion_id"), pendiente["ruta_tira"])
         return "impreso" if ok else "error"
@@ -98,6 +101,9 @@ class PrintQueue:
                         img, evento.get("formato", "tira_5x15"))
                     if pm.imprimir_imagen(img_print, **kw):
                         db.cola_eliminar(p["id"])
+                        # Tira sola → se imprimió duplicada consigo misma
+                        PrintQueue.registrar_par(db, evento, p.get("sesion_id"),
+                                                 p.get("sesion_id"), impreso=True)
                         n += 1
                     else:
                         error_msg = "La impresora rechazó un trabajo."
@@ -135,7 +141,10 @@ class PrintQueue:
             return "en_cola"
 
         ok = PrintQueue._guardar_par(pendiente["ruta_tira"], ruta_tira, evento, fmt)
-        if not ok:
+        if ok:
+            PrintQueue.registrar_par(db, evento, pendiente.get("sesion_id"), sesion_id,
+                                     impreso=False)
+        else:
             db.cola_agregar(evento["id"], pendiente.get("sesion_id"), pendiente["ruta_tira"])
         return "guardado" if ok else "error"
 
@@ -155,6 +164,8 @@ class PrintQueue:
                     ok = PrintQueue._guardar_par(p["ruta_tira"], p["ruta_tira"], evento, fmt)
                     if ok:
                         db.cola_eliminar(p["id"])
+                        PrintQueue.registrar_par(db, evento, p.get("sesion_id"),
+                                                 p.get("sesion_id"), impreso=False)
                         n += 1
                     else:
                         error_msg = "Error al guardar un par."
@@ -163,6 +174,24 @@ class PrintQueue:
             if on_done:
                 on_done(n, error_msg)
         threading.Thread(target=_run, daemon=True).start()
+
+    @staticmethod
+    def registrar_par(db: DatabaseManager, evento: dict,
+                      sesion_id1: int | None, sesion_id2: int | None,
+                      impreso: bool) -> None:
+        """Deja constancia de que las dos tiras se combinaron y, si se imprimieron,
+        de la impresión. Así la galería las marca y "Combinar todas" no las repite."""
+        try:
+            db.marcar_combinadas(sesion_id1, sesion_id2)
+            if impreso:
+                impresora = evento.get("impresora", "")
+                copias = evento.get("copias", 1)
+                for sid in {sesion_id1, sesion_id2}:
+                    if sid:
+                        iid = db.registrar_impresion(sid, impresora, copias)
+                        db.actualizar_estado_impresion(iid, "ok")
+        except Exception as e:
+            print(f"[PrintQueue] No se pudo registrar el par: {e}")
 
     @staticmethod
     def count(db: DatabaseManager, evento_id: int) -> int:
@@ -180,6 +209,8 @@ class PrintQueue:
             escala      = escala,
             color_modo  = evento.get("color_modo", "color"),
             copias      = evento.get("copias", 1),
+            # Dos tiras 2×6 en la hoja → papel con corte de tiras si el driver lo tiene
+            tiras_2x6   = bool(fmt.get("print_2up")),
         )
 
     @staticmethod
@@ -231,10 +262,10 @@ class PrintQueue:
         n2 = os.path.splitext(os.path.basename(ruta2))[0]
         base = f"pareja_{n1}__{n2}"
         ruta_out = os.path.join(evento_dir, base + ".jpg")
-        v = 2
-        while os.path.exists(ruta_out):
-            ruta_out = os.path.join(evento_dir, f"{base}_v{v}.jpg")
-            v += 1
+        # Si este par (en cualquier orden) ya está guardado, no se crea otra copia
+        for existente in (ruta_out, os.path.join(evento_dir, f"pareja_{n2}__{n1}.jpg")):
+            if os.path.exists(existente):
+                return True
         try:
             if fmt.get("print_2up"):
                 pw, ph = fmt["print_w"], fmt["print_h"]

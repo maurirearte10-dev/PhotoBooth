@@ -36,6 +36,9 @@ class DatabaseManager:
             ("eventos", "papel_size",        "TEXT NOT NULL DEFAULT '10x15'"),
             ("eventos", "escala_impresion",  "TEXT NOT NULL DEFAULT 'exacto'"),
             ("eventos", "color_modo",        "TEXT NOT NULL DEFAULT 'color'"),
+            # id de la sesión con la que se combinó la tira (0 = nunca combinada;
+            # su propio id = se duplicó consigo misma)
+            ("sesiones_foto", "combinada_con", "INTEGER NOT NULL DEFAULT 0"),
         ]
         # Cada ALTER TABLE se ejecuta en su propio SAVEPOINT para que un cierre
         # abrupto a mitad de la migración no deje el schema en estado inconsistente:
@@ -351,6 +354,18 @@ class DatabaseManager:
                 "UPDATE sesiones_foto SET impresa = 1 WHERE id = ?", (sesion_id,)
             )
             return cur.lastrowid
+
+    def marcar_combinadas(self, sesion_id1: int | None, sesion_id2: int | None) -> None:
+        """Registra que dos tiras se combinaron entre sí (o una consigo misma)."""
+        if not sesion_id1 and not sesion_id2:
+            return
+        sesion_id1 = sesion_id1 or sesion_id2
+        sesion_id2 = sesion_id2 or sesion_id1
+        with self._conn() as conn:
+            conn.execute("UPDATE sesiones_foto SET combinada_con = ? WHERE id = ?",
+                         (sesion_id2, sesion_id1))
+            conn.execute("UPDATE sesiones_foto SET combinada_con = ? WHERE id = ?",
+                         (sesion_id1, sesion_id2))
 
     def actualizar_estado_impresion(self, impresion_id: int, estado: str) -> None:
         with self._conn() as conn:

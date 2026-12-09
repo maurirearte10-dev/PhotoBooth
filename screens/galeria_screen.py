@@ -87,6 +87,8 @@ class GaleriaScreen(ctk.CTkFrame):
         self._thumb_refs.clear()
 
         sesiones = self.db.listar_sesiones_evento(self.evento["id"])
+        if self._sincronizar_combinadas(sesiones):
+            sesiones = self.db.listar_sesiones_evento(self.evento["id"])
         if not sesiones:
             ctk.CTkLabel(self.scroll,
                          text=t("galeria.sin_sesiones"),
@@ -112,17 +114,29 @@ class GaleriaScreen(ctk.CTkFrame):
         en_cola = sesion["id"] in cola_map
         item_cola = cola_map.get(sesion["id"])
 
-        border_col = C["warning"] if en_cola else C["border"]
+        es_digital = self.evento.get("modo_salida") == "digital"
+        combinada = sesion.get("combinada_con") or 0
+        impresa = bool(sesion.get("impresa", 0)) and not es_digital
+        # Tira nueva = todavía no se combinó ni se imprimió → borde violeta para encontrarla rápido
+        nueva = not combinada and not impresa and not en_cola
+
+        if en_cola:
+            border_col, border_w = C["warning"], 2
+        elif nueva:
+            border_col, border_w = C["primary"], 2
+        else:
+            border_col, border_w = C["border"], 1
         card = ctk.CTkFrame(parent, fg_color=C["bg_card"],
-                            corner_radius=14, border_width=2 if en_cola else 1,
+                            corner_radius=14, border_width=border_w,
                             border_color=border_col)
         card.grid(row=row, column=col, padx=10, pady=10, sticky="nsew")
 
         ruta_tira = sesion.get("ruta_tira")
         if ruta_tira and os.path.exists(ruta_tira):
             try:
-                img = Image.open(ruta_tira)
+                img = Image.open(ruta_tira).convert("RGB")
                 img.thumbnail((180, 300), Image.LANCZOS)
+                img = self._dibujar_marcas(img, sesion, impresa, combinada)
                 photo = ImageTk.PhotoImage(img)
                 self._thumb_refs.append(photo)
                 ctk.CTkLabel(card, image=photo, text="").pack(padx=10, pady=(10, 4))
@@ -144,12 +158,18 @@ class GaleriaScreen(ctk.CTkFrame):
         if en_cola:
             estado_txt = "⏳  En cola — sin pareja"
             estado_col = C["warning"]
-        elif sesion.get("impresa", 0):
+        elif impresa:
             estado_txt = t("galeria.estado_impresa")
             estado_col = C["success"]
+        elif combinada:
+            estado_txt = "🔗  Combinada"
+            estado_col = C["primary"]
+        elif es_digital:
+            estado_txt = "●  Nueva — sin combinar"
+            estado_col = C["primary"]
         else:
             estado_txt = t("galeria.estado_sin_imprimir")
-            estado_col = C["text_muted"]
+            estado_col = C["primary"]
 
         ctk.CTkLabel(card, text=estado_txt,
                      font=ctk.CTkFont(size=11, weight="bold"),
@@ -157,8 +177,6 @@ class GaleriaScreen(ctk.CTkFrame):
 
         btns = ctk.CTkFrame(card, fg_color="transparent")
         btns.pack(pady=(0, 10))
-
-        es_digital = self.evento.get("modo_salida") == "digital"
 
         # Acción principal: imprimir individual o exportar individual
         btn_accion = "💾  Exportar" if es_digital else t("galeria.btn_reimprimir")
@@ -198,6 +216,67 @@ class GaleriaScreen(ctk.CTkFrame):
                       font=ctk.CTkFont(size=14),
                       command=lambda s=sesion: self._eliminar_sesion(s)).pack(
             side="left", padx=3)
+
+    @staticmethod
+    def _dibujar_marcas(img: Image.Image, sesion: dict, impresa: bool,
+                        combinada: int) -> Image.Image:
+        """Dibuja sobre la miniatura (solo en pantalla) las marcas IMPRESA / COMBINADA."""
+        from PIL import ImageDraw, ImageFont
+        marcas = []
+        if impresa:
+            marcas.append(("IMPRESA", (16, 185, 129)))
+        if combinada:
+            txt = "DUPLICADA" if combinada == sesion["id"] else f"COMBINADA #{combinada}"
+            marcas.append((txt, (147, 51, 234)))
+        if not marcas:
+            return img
+        img = img.copy()
+        draw = ImageDraw.Draw(img)
+        def _fuente(size):
+            try:
+                return ImageFont.truetype("arialbd.ttf", size)
+            except Exception:
+                return ImageFont.load_default()
+        y = 6
+        for txt, col in marcas:
+            # Achicar la letra hasta que la etiqueta entre en el ancho de la miniatura
+            size = 12
+            font = _fuente(size)
+            bb = draw.textbbox((0, 0), txt, font=font)
+            while bb[2] - bb[0] + 12 > img.width - 4 and size > 7:
+                size -= 1
+                font = _fuente(size)
+                bb = draw.textbbox((0, 0), txt, font=font)
+            w, h = bb[2] - bb[0] + 12, bb[3] - bb[1] + 8
+            x = (img.width - w) // 2
+            draw.rounded_rectangle([x, y, x + w, y + h], radius=6, fill=col,
+                                   outline=(255, 255, 255), width=1)
+            draw.text((x + 6 - bb[0], y + 4 - bb[1]), txt, fill=(255, 255, 255), font=font)
+            y += h + 4
+        return img
+
+    def _sincronizar_combinadas(self, sesiones: list) -> bool:
+        """Marca como combinadas las tiras que ya tienen su par guardado en la carpeta
+        (pareja_sesion_3_tira__sesion_4_tira.jpg), por ejemplo las combinadas antes de
+        que existiera la marca. Devuelve True si marcó alguna."""
+        import re
+        por_nombre = {}
+        for s in sesiones:
+            if s.get("ruta_tira"):
+                por_nombre[os.path.splitext(os.path.basename(s["ruta_tira"]))[0]] = s
+        cambios = False
+        for ruta in glob.glob(os.path.join(self._evento_dir(), "pareja_*__*.jpg")):
+            nombre = os.path.splitext(os.path.basename(ruta))[0][len("pareja_"):]
+            a, b = nombre.split("__", 1)
+            b = re.sub(r"_v\d+$", "", b)
+            s1, s2 = por_nombre.get(a), por_nombre.get(b)
+            if not s1 or not s2:
+                continue
+            if not s1.get("combinada_con") or not s2.get("combinada_con"):
+                self.db.marcar_combinadas(s1["id"], s2["id"])
+                s1["combinada_con"], s2["combinada_con"] = s2["id"], s1["id"]
+                cambios = True
+        return cambios
 
     def _cargar_parejas(self):
         for w in self.scroll_parejas.winfo_children():
@@ -280,12 +359,26 @@ class GaleriaScreen(ctk.CTkFrame):
     # ── Combinar todas ─────────────────────────────────────────────────────────
 
     def _combinar_todas(self):
-        """Combina todas las tiras del evento en pares, en orden cronológico.
-        Par → automático. Impar → pregunta qué tira repetir para completar el último par."""
-        sesiones = [s for s in self.db.listar_sesiones_evento(self.evento["id"])
+        """Combina en pares, en orden cronológico, SOLO las tiras pendientes: las que
+        todavía no se combinaron y (en modo impresión) tampoco se imprimieron.
+        Así nunca se duplican archivos ni se imprime dos veces la misma tira.
+        Par → automático. Impar → pregunta qué hacer con la que queda sola."""
+        es_digital = self.evento.get("modo_salida") == "digital"
+        todas = self.db.listar_sesiones_evento(self.evento["id"])
+        self._sincronizar_combinadas(todas)
+        con_tira = [s for s in todas
                     if s.get("ruta_tira") and os.path.exists(s["ruta_tira"])]
-        if not sesiones:
+        sesiones = [s for s in con_tira
+                    if not s.get("combinada_con")
+                    and (es_digital or not s.get("impresa"))]
+        if not con_tira:
             messagebox.showinfo("Combinar todas", "No hay tiras para combinar en este evento.")
+            return
+        if not sesiones:
+            accion = "combinadas" if es_digital else "combinadas o impresas"
+            messagebox.showinfo("Combinar todas",
+                                f"No hay tiras nuevas: las {len(con_tira)} tiras del evento "
+                                f"ya están {accion}.")
             return
         sesiones.sort(key=lambda s: (s.get("timestamp", ""), s["id"]))
 
@@ -312,7 +405,8 @@ class GaleriaScreen(ctk.CTkFrame):
                      font=ctk.CTkFont(size=15, weight="bold"),
                      text_color=C["text"]).pack(padx=24, pady=(20, 4), anchor="w")
         ctk.CTkLabel(win,
-                     text="¿Qué tira querés repetir para completar el último par?",
+                     text="Podés duplicarla (las 2 copias en la misma hoja) o dejarla "
+                          "para combinarla con la próxima sesión.",
                      font=ctk.CTkFont(size=12),
                      text_color=C["text_muted"]).pack(padx=24, pady=(0, 14), anchor="w")
 
@@ -324,8 +418,8 @@ class GaleriaScreen(ctk.CTkFrame):
             win.destroy()
             self._ejecutar_combinar_todas(pares + [(sola, rep)])
 
-        # La que queda sola primero (repetirla = duplicarla)
-        for s in [sola] + list(reversed(sesiones[:-1])):
+        # Solo la que queda sola: repetir otra tira la imprimiría en dos hojas distintas
+        for s in [sola]:
             es_sola = s["id"] == sola["id"]
             card = ctk.CTkFrame(scroll, fg_color=C["bg_card"], corner_radius=14,
                                 border_width=2 if es_sola else 1,
@@ -357,31 +451,28 @@ class GaleriaScreen(ctk.CTkFrame):
                           command=lambda r=s: _elegir(r)
                           ).pack(padx=12, pady=(0, 14), fill="x")
 
-        ctk.CTkButton(win, text="Cancelar",
+        pie = ctk.CTkFrame(win, fg_color="transparent")
+        pie.pack(pady=(0, 14))
+        if pares:
+            def _dejar():
+                win.destroy()
+                self._ejecutar_combinar_todas(pares)
+            ctk.CTkButton(pie, text="Dejarla para después (sin pareja)",
+                          fg_color=C["bg_hover"], border_width=1,
+                          border_color=C["border"], text_color=C["text"],
+                          command=_dejar).pack(side="left", padx=6)
+        ctk.CTkButton(pie, text="Cancelar",
                       fg_color="transparent", border_width=1,
                       border_color=C["border"], text_color=C["text_gray"],
-                      command=win.destroy).pack(pady=(0, 14))
+                      command=win.destroy).pack(side="left", padx=6)
 
     def _ejecutar_combinar_todas(self, pares: list):
         from modules.print_queue import PrintQueue
         from config.formatos import get_formato
 
         es_digital = self.evento.get("modo_salida") == "digital"
-        borrar_anteriores = False
-        anteriores: list = []
 
-        if es_digital:
-            anteriores = glob.glob(os.path.join(self._evento_dir(), "pareja_*.jpg"))
-            if anteriores:
-                resp = messagebox.askyesnocancel(
-                    "Combinar todas",
-                    f"Ya hay {len(anteriores)} combinadas guardadas en la carpeta.\n\n"
-                    "Sí = borrarlas y reemplazarlas por las nuevas\n"
-                    "No = conservarlas y agregar las nuevas")
-                if resp is None:
-                    return
-                borrar_anteriores = resp
-        else:
+        if not es_digital:
             if not messagebox.askyesno(
                     "Combinar todas",
                     f"Se van a imprimir {len(pares)} hojas 10×15 "
@@ -389,35 +480,28 @@ class GaleriaScreen(ctk.CTkFrame):
                 return
 
         fmt = get_formato(self.evento.get("formato", "tira_5x15"))
-        impresora = self.evento.get("impresora", "")
-        copias = self.evento.get("copias", 1)
         self._btn_todas.configure(state="disabled", text="⏳  Combinando...")
 
         def _run():
-            if borrar_anteriores:
-                for f in anteriores:
-                    try:
-                        os.remove(f)
-                    except OSError:
-                        pass
             ok_n, errores = 0, []
+            procesadas = set()
             for s1, s2 in pares:
                 r1, r2 = s1["ruta_tira"], s2["ruta_tira"]
                 if es_digital:
                     ok = PrintQueue._guardar_par(r1, r2, self.evento, fmt)
                 else:
                     ok = PrintQueue._imprimir_par(r1, r2, self.evento, fmt)
-                    if ok:
-                        for sid in {s1["id"], s2["id"]}:
-                            iid = self.db.registrar_impresion(sid, impresora, copias)
-                            self.db.actualizar_estado_impresion(iid, "ok")
                 if ok:
+                    PrintQueue.registrar_par(self.db, self.evento, s1["id"], s2["id"],
+                                             impreso=not es_digital)
+                    procesadas.update({s1["id"], s2["id"]})
                     ok_n += 1
                 else:
                     errores.append(f"{os.path.basename(r1)} + {os.path.basename(r2)}")
-            # Todas las tiras quedaron combinadas → la cola de "sin pareja" ya no aplica
+            # Las tiras que se combinaron ya no esperan pareja en la cola
             for c in self.db.cola_todos(self.evento["id"]):
-                self.db.cola_eliminar(c["id"])
+                if c.get("sesion_id") in procesadas:
+                    self.db.cola_eliminar(c["id"])
 
             def _fin():
                 self._btn_todas.configure(state="normal", text="🔗  Combinar todas")
@@ -446,6 +530,8 @@ class GaleriaScreen(ctk.CTkFrame):
             try:
                 from modules.printer_manager import PrinterManager
                 pm  = PrinterManager(impresora)
+                from config.formatos import get_formato
+                fmt = get_formato(self.evento.get("formato", "tira_5x15"))
                 img = Image.open(ruta).convert("RGB")
                 pm.imprimir_imagen(
                     img,
@@ -455,6 +541,7 @@ class GaleriaScreen(ctk.CTkFrame):
                     escala      = self.evento.get("escala_impresion", "exacto"),
                     color_modo  = self.evento.get("color_modo", "color"),
                     copias      = copias,
+                    tiras_2x6   = bool(fmt.get("print_2up")),
                 )
                 self.after(0, lambda: messagebox.showinfo("Listo", "Imagen enviada a la impresora."))
             except Exception as e:
@@ -495,6 +582,7 @@ class GaleriaScreen(ctk.CTkFrame):
                     escala      = escala,
                     color_modo  = self.evento.get("color_modo", "color"),
                     copias      = copias,
+                    tiras_2x6   = bool(fmt.get("print_2up")),
                 )
                 iid = self.db.registrar_impresion(sesion["id"], impresora, copias)
                 self.db.actualizar_estado_impresion(iid, "ok")
@@ -562,6 +650,9 @@ class GaleriaScreen(ctk.CTkFrame):
             fmt = get_formato(self.evento.get("formato", "tira_5x15"))
             def _run():
                 ok = PrintQueue._guardar_par(ruta_base, pareja["ruta_tira"], self.evento, fmt)
+                if ok:
+                    PrintQueue.registrar_par(self.db, self.evento, sesion_base["id"],
+                                             pareja["id"], impreso=False)
                 msg = "💾  Par exportado correctamente." if ok else "✗  Error al exportar."
                 self.after(0, lambda: messagebox.showinfo("Exportar", msg))
                 self.after(0, self._cargar)
@@ -660,7 +751,9 @@ class GaleriaScreen(ctk.CTkFrame):
             if item_cola.get("id"):
                 self.db.cola_eliminar(item_cola["id"])
             def _run():
-                PrintQueue._imprimir_par(ruta_pendiente, ruta_pareja, self.evento, fmt)
+                if PrintQueue._imprimir_par(ruta_pendiente, ruta_pareja, self.evento, fmt):
+                    PrintQueue.registrar_par(self.db, self.evento, sesion_cola["id"],
+                                             pareja["id"], impreso=True)
                 self.after(0, self._cargar)
             threading.Thread(target=_run, daemon=True).start()
 

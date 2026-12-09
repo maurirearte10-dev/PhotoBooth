@@ -38,7 +38,18 @@ LAYOUT_PRESETS = [
     {"key": "con_texto",    "label": "Fotos + Panel texto", "desc": "3 fotos + 1 panel de branding al final"},
     {"key": "dos_columnas", "label": "Dos columnas",        "desc": "Grilla 2×N (para 10×15 cm)"},
     {"key": "fotos_arriba", "label": "Fotos arriba (fondo decorativo)", "desc": "Fotos en zona superior, diseño de fondo visible abajo"},
+    {"key": "marcos",       "label": "Marcos del diseño",  "desc": "Detecta los huecos de la imagen de fondo"},
 ]
+
+AYUDA_MARCOS = (
+    "No se encontraron marcos en la imagen.\n\n"
+    "Para que se detecten, el diseño tiene que tener los huecos de las fotos:\n"
+    "  • transparentes (PNG con transparencia), o\n"
+    "  • en blanco liso,\n"
+    "cada marco separado de los demás.\n\n"
+    "Medidas recomendadas: tira 5×15 → 600×1800 px (o proporción 1:3); "
+    "10×15 → 1200×1800 px (proporción 2:3)."
+)
 
 
 def _foto_muestra(w: int, h: int, idx: int, label: str = "") -> Image.Image:
@@ -87,6 +98,17 @@ class TemplateDesigner(ctk.CTkToplevel):
         self.grab_set()
 
         self._config = self._config_inicial(plantilla, formato_key)
+        # Diseño con huecos transparentes (layout "marcos"); se guarda como PNG al guardar
+        self._overlay_img: Image.Image | None = None
+        ov = self._config.get("overlay_imagen")
+        if ov and os.path.exists(ov):
+            try:
+                self._overlay_img = Image.open(ov).convert("RGBA")
+            except Exception:
+                self._overlay_img = None
+        self._prev_geom = (0, 0, 1.0)   # (left, top, escala) de la imagen en el canvas
+        self._drag: dict | None = None
+        self._drag_after: str | None = None
         self._build_ui()
         self._refresh_all()
 
@@ -214,6 +236,8 @@ class TemplateDesigner(ctk.CTkToplevel):
 
     def _recalcular_slots(self):
         cfg = self._config
+        if cfg.get("layout") == "marcos":
+            return   # posiciones salen del diseño (o del ajuste a mano): no recalcular
         nuevos = self._slots_para_layout(
             cfg["layout"], cfg["ancho"], cfg["alto"],
             cfg["n_fotos"], cfg["cols"],
@@ -396,6 +420,10 @@ class TemplateDesigner(ctk.CTkToplevel):
         hsb.pack(side="bottom", fill="x")
         self.prev_canvas.pack(fill="both", expand=True)
 
+        # Ajuste a mano de los marcos: arrastrar mueve, esquina inferior derecha agranda
+        self.prev_canvas.bind("<ButtonPress-1>", self._on_press)
+        self.prev_canvas.bind("<B1-Motion>", self._on_motion)
+        self.prev_canvas.bind("<ButtonRelease-1>", self._on_release)
         self.prev_canvas.bind("<MouseWheel>", self._on_mousewheel)
         self.prev_canvas.bind("<Button-4>", self._on_mousewheel)
         self.prev_canvas.bind("<Button-5>", self._on_mousewheel)
@@ -689,6 +717,12 @@ class TemplateDesigner(ctk.CTkToplevel):
                               fg_color="transparent", text_color=C["primary"],
                               command=lambda idx=i: self._mover_slot(idx, -1)).pack(
                     side="right", padx=2, pady=4)
+            if self._config.get("layout") == "marcos":
+                # Quitar un marco detectado de más (ej. una zona blanca que no es foto)
+                ctk.CTkButton(row, text="✕", width=32, height=28,
+                              fg_color="transparent", text_color="#cc4444",
+                              command=lambda s=slot: self._quitar_slot(s)).pack(
+                    side="right", padx=2, pady=4)
             if i < len(foto_slots) - 1:
                 ctk.CTkButton(row, text="↓", width=32, height=28,
                               fg_color="transparent", text_color=C["primary"],
@@ -735,13 +769,139 @@ class TemplateDesigner(ctk.CTkToplevel):
             "n_fotos":  fmt["n_fotos"],
             "cols":     fmt["cols"],
         })
+        if self._config.get("layout") == "marcos":
+            self._detectar_marcos()
+            return
         self._recalcular_slots()
         self._refresh_all()
 
     def _on_layout_change(self):
-        self._config["layout"] = self.layout_var.get()
+        anterior = self._config.get("layout", "simetrico")
+        nuevo = self.layout_var.get()
+        if nuevo == "marcos":
+            self._config["layout"] = "marcos"
+            if not self._detectar_marcos():
+                self._config["layout"] = anterior
+                self.layout_var.set(anterior)
+            return
+        # Saliendo de "marcos": volver a la cantidad de fotos del formato, sin diseño encima
+        if anterior == "marcos":
+            self._config["n_fotos"] = get_formato(self._config["formato"])["n_fotos"]
+            self._config["overlay_imagen"] = None
+            self._overlay_img = None
+        self._config["layout"] = nuevo
         self._recalcular_slots()
         self._refresh_all()
+
+    # ── Marcos del diseño ──────────────────────────────────────────────────────
+
+    def _detectar_marcos(self) -> bool:
+        """Detecta los huecos de la imagen de fondo y pone una foto en cada uno."""
+        from tkinter import messagebox
+        from modules.marcos_detector import detectar_marcos
+
+        fi = self._config.get("fondo_imagen")
+        if not (fi and os.path.exists(fi)):
+            fi = filedialog.askopenfilename(
+                parent=self, title="Elegí el diseño con los marcos",
+                filetypes=[("Imágenes", "*.png *.jpg *.jpeg *.bmp"), ("Todos", "*.*")])
+            if not fi:
+                return False
+            self._config["fondo_imagen"] = fi
+            self.lbl_fondo_path.configure(text=os.path.basename(fi))
+
+        W, H = self._config["ancho"], self._config["alto"]
+        try:
+            res = detectar_marcos(fi, W, H)
+        except Exception as e:
+            messagebox.showerror("Marcos del diseño", f"No se pudo leer la imagen:\n{e}", parent=self)
+            return False
+        if not res["slots"]:
+            messagebox.showwarning("Marcos del diseño", AYUDA_MARCOS, parent=self)
+            return False
+
+        self._config["slots"] = res["slots"]
+        self._config["n_fotos"] = len(res["slots"])
+        self._overlay_img = res["overlay"]
+
+        img = Image.open(fi)
+        ratio_img, ratio_fmt = img.width / img.height, W / H
+        aviso = ""
+        if abs(ratio_img - ratio_fmt) / ratio_fmt > 0.03:
+            aviso = (f"\n\nOjo: la imagen mide {img.width}×{img.height} y no tiene la "
+                     f"proporción del formato ({W}×{H}); se va a estirar.")
+        self._refresh_all()
+        messagebox.showinfo(
+            "Marcos del diseño",
+            f"Se detectaron {len(res['slots'])} marcos → la cabina va a sacar "
+            f"{len(res['slots'])} fotos por tira.\n\n"
+            "Si hace falta, arrastrá cada foto en la vista previa para moverla, "
+            "o la esquina inferior derecha para cambiarle el tamaño." + aviso,
+            parent=self)
+        return True
+
+    def _quitar_slot(self, slot: dict):
+        slots = self._config["slots"]
+        if sum(1 for s in slots if s.get("type") == "foto") <= 1:
+            return
+        slots.remove(slot)
+        for i, s in enumerate(sorted((s for s in slots if s.get("type") == "foto"),
+                                     key=lambda s: s.get("orden", 0))):
+            s["orden"] = i + 1
+        self._config["n_fotos"] = sum(1 for s in slots if s.get("type") == "foto")
+        self._build_orden_ui()
+        self._refresh_preview()
+
+    # ── Ajuste a mano (arrastrar en la vista previa) ───────────────────────────
+
+    _HANDLE_PX = 16   # zona de la esquina para agrandar, en px de pantalla
+
+    def _a_canvas(self, event) -> tuple[float, float]:
+        left, top, esc = self._prev_geom
+        x = (self.prev_canvas.canvasx(event.x) - left) / esc
+        y = (self.prev_canvas.canvasy(event.y) - top) / esc
+        return x, y
+
+    def _on_press(self, event):
+        if self._config.get("layout") != "marcos":
+            return
+        x, y = self._a_canvas(event)
+        esc = self._prev_geom[2]
+        handle = self._HANDLE_PX / esc
+        # Recorrer de arriba hacia abajo en z (los últimos se dibujan encima)
+        for s in reversed([s for s in self._config["slots"] if s.get("type") == "foto"]):
+            x1, y1 = s["x"] + s["w"], s["y"] + s["h"]
+            if s["x"] <= x <= x1 and s["y"] <= y <= y1:
+                modo = "resize" if (x1 - x <= handle and y1 - y <= handle) else "move"
+                self._drag = {"slot": s, "modo": modo, "x0": x, "y0": y,
+                              "orig": (s["x"], s["y"], s["w"], s["h"])}
+                return
+
+    def _on_motion(self, event):
+        if not self._drag:
+            return
+        x, y = self._a_canvas(event)
+        s = self._drag["slot"]
+        ox, oy, ow, oh = self._drag["orig"]
+        dx, dy = int(x - self._drag["x0"]), int(y - self._drag["y0"])
+        W, H = self._config["ancho"], self._config["alto"]
+        if self._drag["modo"] == "move":
+            s["x"] = max(0, min(W - ow, ox + dx))
+            s["y"] = max(0, min(H - oh, oy + dy))
+        else:
+            s["w"] = max(40, min(W - ox, ow + dx))
+            s["h"] = max(40, min(H - oy, oh + dy))
+        if not self._drag_after:   # no redibujar más de ~25 veces por segundo
+            self._drag_after = self.after(40, self._redibujar_drag)
+
+    def _redibujar_drag(self):
+        self._drag_after = None
+        self._refresh_preview()
+
+    def _on_release(self, _event):
+        if self._drag:
+            self._drag = None
+            self._refresh_preview()
 
     def _on_change(self):
         self._config["padding"] = self.padding_var.get()
@@ -800,6 +960,9 @@ class TemplateDesigner(ctk.CTkToplevel):
         if path:
             self._config["fondo_imagen"] = path
             self.lbl_fondo_path.configure(text=os.path.basename(path))
+            if self._config.get("layout") == "marcos":
+                self._detectar_marcos()
+                return
             self._refresh_preview()
 
     def _elegir_color_panel(self):
@@ -884,6 +1047,23 @@ class TemplateDesigner(ctk.CTkToplevel):
         self.prev_canvas.create_image(cx, cy, anchor="center", image=self._preview_photo)
         self.prev_canvas.configure(scrollregion=(0, 0, max(pw, cw), max(ph, ch)))
 
+        left, top, esc = cx - pw // 2, cy - ph // 2, pw / W
+        self._prev_geom = (left, top, esc)
+        if self._config.get("layout") == "marcos":
+            # Contorno de cada foto + manija de la esquina para el ajuste a mano
+            hp = self._HANDLE_PX
+            for s in self._config.get("slots", []):
+                if s.get("type") != "foto":
+                    continue
+                x0, y0 = left + s["x"] * esc, top + s["y"] * esc
+                x1, y1 = x0 + s["w"] * esc, y0 + s["h"] * esc
+                activo = self._drag and self._drag["slot"] is s
+                self.prev_canvas.create_rectangle(
+                    x0, y0, x1, y1, outline=C["primary"] if activo else "#00e5ff",
+                    width=2, dash=() if activo else (4, 3))
+                self.prev_canvas.create_rectangle(x1 - hp, y1 - hp, x1, y1,
+                                                  fill="#00e5ff", outline="")
+
         pct = int(scale * 100)
         self.lbl_zoom.configure(text=f"{pct}%")
 
@@ -895,7 +1075,10 @@ class TemplateDesigner(ctk.CTkToplevel):
     def _render_preview(self, W: int, H: int) -> Image.Image:
         # Fondo
         fi = self._config.get("fondo_imagen")
-        if fi and os.path.exists(fi):
+        marcos = self._config.get("layout") == "marcos" and self._overlay_img is not None
+        if marcos:
+            canvas = Image.new("RGB", (W, H), "#ffffff")   # el diseño va encima, al final
+        elif fi and os.path.exists(fi):
             canvas = Image.open(fi).convert("RGB").resize((W, H), Image.LANCZOS)
         else:
             canvas = Image.new("RGB", (W, H),
@@ -945,6 +1128,12 @@ class TemplateDesigner(ctk.CTkToplevel):
                     draw.text((x + (sw - tw) // 2, y_sub),
                               txt_s, fill=color_sub, font=fnt_s)
 
+        if marcos:
+            ov = self._overlay_img
+            if ov.size != (W, H):
+                ov = ov.resize((W, H), Image.LANCZOS)
+            canvas = Image.alpha_composite(canvas.convert("RGBA"), ov).convert("RGB")
+
         # Logo global
         logo = self._config.get("logo")
         if logo and logo.get("path") and os.path.exists(logo["path"]):
@@ -968,6 +1157,13 @@ class TemplateDesigner(ctk.CTkToplevel):
                       self._config["nombre"].lower()) + f"_{int(time.time())}"
         ruta_json    = os.path.join(TEMPLATES_DIR, f"{slug}.json")
         ruta_preview = os.path.join(TEMPLATES_DIR, f"{slug}_preview.png")
+
+        if self._config.get("layout") == "marcos" and self._overlay_img is not None:
+            ruta_overlay = os.path.join(TEMPLATES_DIR, f"{slug}_overlay.png")
+            self._overlay_img.save(ruta_overlay)
+            self._config["overlay_imagen"] = ruta_overlay
+        else:
+            self._config["overlay_imagen"] = None
 
         with open(ruta_json, "w", encoding="utf-8") as f:
             json.dump(self._config, f, ensure_ascii=False, indent=2)

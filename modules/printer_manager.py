@@ -127,13 +127,26 @@ class PrinterManager:
         "10x15": (100, 150),
         "15x21": (150, 210),
     }
+    # Medida nominal de cada papel en 1/100 pulgada (como los informa el driver),
+    # para elegir el papel REAL de la impresora en vez de inventar uno.
+    # "10x15" es en realidad 4×6" (Kodak 305 lo informa como 409×622 con sobrebarrido).
+    PAPEL_U = {
+        "A4":    (827, 1169),
+        "carta": (850, 1100),
+        "10x15": (400, 600),
+        "15x21": (600, 800),
+    }
 
     def imprimir_imagen(self, img: Image.Image, dpi: int = 300,
                         target_w_mm: float = 0, target_h_mm: float = 0,
                         papel_size: str = "10x15", escala: str = "exacto",
-                        color_modo: str = "color", copias: int = 1) -> bool:
+                        color_modo: str = "color", copias: int = 1,
+                        tiras_2x6: bool = False) -> bool:
         """
         Envía la imagen a la impresora.
+        tiras_2x6: la imagen son dos tiras 2×6 lado a lado → si el driver tiene un papel
+                   con corte de tiras (Kodak 305: "2 x 6 in x 2 Tipo1") se usa ese, así la
+                   impresora entrega las dos tiras ya cortadas.
         papel_size: clave del papel cargado ("A4", "carta", "10x15", "15x21")
         escala: "exacto" (tamaño físico real centrado) | "llenar" (escala al papel)
         color_modo: "color" | "byn"
@@ -145,7 +158,7 @@ class PrinterManager:
         try:
             return self._imprimir_powershell(
                 img, target_w_mm, target_h_mm,
-                papel_size, escala, copias)
+                papel_size, escala, copias, tiras_2x6)
         except Exception as e:
             print(f"[PrinterManager] powershell error: {e}")
         return self._imprimir_startfile(img)
@@ -187,7 +200,8 @@ class PrinterManager:
                               target_h_mm: float = 0,
                               papel_size: str = "10x15",
                               escala: str = "exacto",
-                              copias: int = 1) -> bool:
+                              copias: int = 1,
+                              tiras_2x6: bool = False) -> bool:
         """
         Imprime usando PowerShell + System.Drawing.
         Coordenadas en unidades Display (1/100 pulgada) — coincide con MarginBounds.
@@ -197,52 +211,8 @@ class PrinterManager:
         tmp.close()
         try:
             img.convert("RGB").save(tmp.name, "JPEG", quality=95)
-
-            # Tamaño del papel en unidades Display (1/100 pulgada)
-            pw_mm, ph_mm = self.PAPEL_MM.get(papel_size, (100, 150))
-            pw_u = int(pw_mm / 25.4 * 100)
-            ph_u = int(ph_mm / 25.4 * 100)
-
-            if escala == "exacto" and target_w_mm > 0 and target_h_mm > 0:
-                # Tamaño físico exacto de la imagen, centrado en el papel físico (PageBounds)
-                # Usar PageBounds en vez de MarginBounds evita el descentrado causado por
-                # márgenes asimétricos del driver (ej: Kodak 305 tiene márgenes distintos por lado)
-                draw_block = f"""
-    $e.Graphics.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
-    $pu_w  = [int]({target_w_mm} / 25.4 * 100)
-    $pu_h  = [int]({target_h_mm} / 25.4 * 100)
-    $rect  = $e.PageBounds
-    $x     = [int]($rect.Left + ($rect.Width  - $pu_w) / 2)
-    $y     = [int]($rect.Top  + ($rect.Height - $pu_h) / 2)
-    $e.Graphics.DrawImage($bmp, $x, $y, $pu_w, $pu_h)"""
-            else:
-                # Llenar hoja: escalar para ocupar todo el papel físico (PageBounds)
-                draw_block = """
-    $e.Graphics.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
-    $rect  = $e.PageBounds
-    $ratio = [Math]::Min([double]$rect.Width / $bmp.Width, [double]$rect.Height / $bmp.Height)
-    $w = [int]($bmp.Width  * $ratio)
-    $h = [int]($bmp.Height * $ratio)
-    $x = [int]($rect.Left + ($rect.Width  - $w) / 2)
-    $y = [int]($rect.Top  + ($rect.Height - $h) / 2)
-    $e.Graphics.DrawImage($bmp, $x, $y, $w, $h)"""
-
-            # Printer name and path passed via env vars — never embedded in script string
-            ps = f"""
-Add-Type -AssemblyName System.Drawing
-$bmp = [System.Drawing.Bitmap]::new($env:PS_FILE_PATH)
-$pd  = New-Object System.Drawing.Printing.PrintDocument
-$pd.PrinterSettings.PrinterName = $env:PS_PRINTER_NAME
-$pd.PrinterSettings.Copies     = {max(1, int(copias))}
-$paperSize = New-Object System.Drawing.Printing.PaperSize('Custom', {pw_u}, {ph_u})
-$pd.DefaultPageSettings.PaperSize = $paperSize
-$pd.DefaultPageSettings.Landscape = ($bmp.Width -gt $bmp.Height)
-$pd.add_PrintPage({{
-    param($s, $e){draw_block}
-}})
-$pd.Print()
-$bmp.Dispose()
-"""
+            ps = self._script_powershell(target_w_mm, target_h_mm, papel_size, escala,
+                                         copias, tiras_2x6)
             ps_env = os.environ.copy()
             ps_env["PS_PRINTER_NAME"] = self.nombre or ""
             ps_env["PS_FILE_PATH"] = tmp.name
@@ -263,6 +233,87 @@ $bmp.Dispose()
                 os.unlink(tmp.name)
             except Exception:
                 pass
+
+    def _script_powershell(self, target_w_mm: float, target_h_mm: float,
+                           papel_size: str, escala: str, copias: int,
+                           tiras_2x6: bool = False, solo_diagnostico: bool = False) -> str:
+        """
+        Script de impresión (System.Drawing). Unidades Display = 1/100 pulgada.
+
+        Centrado:
+          - Usa el papel REAL del driver (el elegido en la impresora si coincide con
+            papel_size, si no el primero de su lista que coincida). Antes se inventaba un
+            papel 'Custom' de 100×150 mm (393×590) más chico que el 4×6 real de la Kodak
+            (409×622): el centro quedaba corrido y el corte de las tiras 2×6 caía fuera de lugar.
+          - Centra sobre PageBounds descontando HardMargin (el origen del Graphics está en
+            el margen no imprimible) y sin redondear (coordenadas en float).
+
+        Tiras 2×6 (tiras_2x6): se prefiere el papel del driver con corte de tiras del mismo
+        tamaño que la hoja (Kodak 305: "2 x 6 in x 2 Tipo1", 409×622) → la impresora corta
+        la hoja al medio y entrega dos tiras.
+
+        Sin bordes: las impresoras de fotos informan el papel con sobrebarrido (Kodak 4×6 =
+        4,09×6,22"). Si la imagen ocupa casi toda la hoja (≥ 90 %), se la estira hasta cubrir
+        PageBounds; dibujarla a 4×6" exactos dejaba filetes blancos en los bordes.
+        """
+        tw_u, th_u = self.PAPEL_U.get(papel_size, (400, 600))
+        if escala == "exacto" and target_w_mm > 0 and target_h_mm > 0:
+            size_block = f"""
+    $w = [double]{target_w_mm} / 25.4 * 100
+    $h = [double]{target_h_mm} / 25.4 * 100"""
+        else:
+            # Llenar hoja: escalar para ocupar todo el papel físico manteniendo proporción
+            size_block = """
+    $ratio = [Math]::Min([double]$pb.Width / $bmp.Width, [double]$pb.Height / $bmp.Height)
+    $w = $bmp.Width  * $ratio
+    $h = $bmp.Height * $ratio"""
+
+        # Nombre de impresora y ruta van por variables de entorno, nunca dentro del script
+        return f"""
+Add-Type -AssemblyName System.Drawing
+$bmp = [System.Drawing.Bitmap]::new($env:PS_FILE_PATH)
+$pd  = New-Object System.Drawing.Printing.PrintDocument
+$pd.PrinterSettings.PrinterName = $env:PS_PRINTER_NAME
+$pd.PrinterSettings.Copies     = {max(1, int(copias))}
+
+function Test-Papel($p) {{
+    $a = [Math]::Min($p.Width, $p.Height); $b = [Math]::Max($p.Width, $p.Height)
+    return ([Math]::Abs($a - {tw_u}) -le 25) -and ([Math]::Abs($b - {th_u}) -le 30)
+}}
+$papel = $null
+if ({'$true' if tiras_2x6 else '$false'}) {{
+    # Papel con corte de tiras 2×6, del tamaño de la hoja completa
+    $papel = $pd.PrinterSettings.PaperSizes | Where-Object {{
+        ($_.PaperName -match '2 *x *6') -and (Test-Papel $_) }} | Select-Object -First 1
+}}
+if (-not $papel) {{ $papel = $pd.PrinterSettings.DefaultPageSettings.PaperSize }}
+if (-not (Test-Papel $papel)) {{
+    $papel = $pd.PrinterSettings.PaperSizes | Where-Object {{ Test-Papel $_ }} | Select-Object -First 1
+}}
+if (-not $papel) {{
+    $papel = New-Object System.Drawing.Printing.PaperSize('Custom', {tw_u}, {th_u})
+}}
+$pd.DefaultPageSettings.PaperSize = $papel
+$pd.DefaultPageSettings.Landscape = ($bmp.Width -gt $bmp.Height)
+{'Write-Output ("PAPEL=" + $papel.PaperName + " " + $papel.Width + "x" + $papel.Height); $bmp.Dispose(); return' if solo_diagnostico else ''}
+
+$pd.add_PrintPage({{
+    param($s, $e)
+    $e.Graphics.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+    $pb = $e.PageBounds{size_block}
+    if (($w -ge $pb.Width * 0.9) -and ($h -ge $pb.Height * 0.9)) {{
+        # Imagen del tamaño de la hoja → cubrir todo el papel (sin filetes blancos)
+        $cov = [Math]::Max([double]$pb.Width / $bmp.Width, [double]$pb.Height / $bmp.Height)
+        $w = $bmp.Width * $cov
+        $h = $bmp.Height * $cov
+    }}
+    $x = ($pb.Width  - $w) / 2.0 - $e.PageSettings.HardMarginX
+    $y = ($pb.Height - $h) / 2.0 - $e.PageSettings.HardMarginY
+    $e.Graphics.DrawImage($bmp, [single]$x, [single]$y, [single]$w, [single]$h)
+}})
+$pd.Print()
+$bmp.Dispose()
+"""
 
     def _imprimir_startfile(self, img: Image.Image) -> bool:
         """Último recurso: abre el archivo con el visor de impresión del sistema."""
